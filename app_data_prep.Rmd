@@ -31,7 +31,7 @@ section 0).
 |-------------------------|-----------------------------------------------|
 | `final_indicators.csv` | One row per water supply, one column per indicator (raw values). Also saved as `data/rapid/outputs/final_indicators_<date>.csv`. |
 | `supply_indicator_weights.csv` | One row per water supply: its source category and one `wt_<indicator>` weight (0-1) per indicator. Also saved as `data/rapid/outputs/supply_indicator_weights_<date>.csv`. |
-| `water_supplies.csv` | Water supply attributes + state water rights doctrine |
+| `water_supplies.csv` | Water supply attributes + service reach + state water rights doctrine |
 | `wbm_data.gpkg` | LOCA2 climate change summary, spatialized |
 | `municipal_hauled.gpkg` | Municipal / hauled / tribal / purchased supplies |
 
@@ -438,8 +438,9 @@ write_csv(supply_indicator_weights, file.path(dir_app, "supply_indicator_weights
 
 # 4. Water supplies
 
-Built here, written at the end of section 5 once the state water rights
-attributes have been attached. This is the only write of `water_supplies.csv`.
+Built here, written at the end of section 6 once the service reach (section 5)
+and state water rights (section 6) attributes have been attached. This is the
+only write of `water_supplies.csv`.
 
 ```{r water-supplies}
 water_supplies <- get_wsd(rapid = TRUE) |>
@@ -450,7 +451,95 @@ water_supplies <- get_wsd(rapid = TRUE) |>
 dim(water_supplies)
 ```
 
-# 5. State water rights doctrine
+# 5. Service reach
+
+Written by `calc_service_reach()` in `rapid_workflow.Rmd` (see
+`Explore/explore_service_reach.Rmd` for the logic). Each supply gets a service
+reach category from the people it serves and its role at the park:
+
+| `service_reach` | Meaning |
+|-----------------|---------|
+| Wide | High scale (> 3,300 people), or the primary system at a busy park |
+| Moderate | Moderate scale (501-3,300), or a primary system at a moderately busy park, or a secondary system at a busy park |
+| Focused | Small, non-public, or staff-only systems |
+| Not assessed | Municipal/purchased, non-potable, proposed, or inactive in the WSD |
+
+Like the water rights doctrine, these are **descriptive** attributes joined
+onto `water_supplies.csv`. They are not indicators: they are not normalized,
+scored, or source-type weighted, and they stay out of `final_indicators.csv`.
+Reach describes how many people a system serves, not how important it is.
+
+Columns carried to the app:
+
+-   `service_reach`, `service_reach_reason`, `wide_reach`: the **filter**
+    (category, the rule that set it, and a Wide yes/no shortcut).
+-   `population_estimate`: the candidate **size variable** at park-level zoom.
+    SDWA population served, or an assumed 24 / 25 for systems with no SDWA
+    match (`population_source` says which). It is `NA` for every Not assessed
+    supply, so the app needs a default size for those, and it is heavily
+    skewed (tens to tens of thousands), so size on a log or square-root scale.
+    Sizing by the `service_reach` category is the simpler alternative.
+-   `system_category`, `park_role`, `park_visitation_class`: the inputs
+    behind the category, for the popup.
+
+```{r service-reach}
+reach_file <- latest_file("service_reach")
+stopifnot(!is.na(reach_file))
+cat("Reading:", basename(reach_file), "\n")
+
+reach_levels <- c("Wide", "Moderate", "Focused", "Not assessed")
+
+service_reach <- read_csv(reach_file, show_col_types = FALSE) |>
+  distinct(wsd_source_id, .keep_all = TRUE) |>
+  select(wsd_source_id, service_reach, service_reach_reason, wide_reach,
+         population_estimate, population_source,
+         system_category, park_role, park_visitation_class)
+
+# SDWA release the populations come from
+read_csv(reach_file, show_col_types = FALSE, col_select = c(sdwa_release, sdwa_download_date)) |>
+  distinct()
+
+stopifnot(
+  "Unknown service_reach category in the service reach file" =
+    all(service_reach$service_reach %in% reach_levels),
+  "Not assessed supplies should have no population_estimate" =
+    all(is.na(service_reach$population_estimate[service_reach$service_reach == "Not assessed"]))
+)
+
+count(service_reach, service_reach, service_reach_reason)
+```
+
+```{r join-service-reach}
+sr_cols <- setdiff(names(service_reach), "wsd_source_id")
+
+water_supplies <- water_supplies |>
+  select(-any_of(sr_cols)) |>   # keeps the chunk idempotent on re-run
+  left_join(service_reach, by = "wsd_source_id")
+
+supplies_tbl <- st_drop_geometry(water_supplies)   # summaries only, no geometry
+
+# Supplies with no service reach: the rapid list changed since
+# calc_service_reach() last ran. Re-run it if this is not empty.
+supplies_tbl |>
+  filter(is.na(service_reach)) |>
+  select(wsd_source_id, park_unit, source_type, active)
+
+# Service reach rows with no matching supply (dropped by the join)
+setdiff(service_reach$wsd_source_id, supplies_tbl$wsd_source_id)
+
+count(supplies_tbl, service_reach)
+
+# Size variable: spread of population_estimate among assessed supplies
+supplies_tbl |>
+  filter(!is.na(population_estimate)) |>
+  group_by(service_reach) |>
+  summarise(n = n(),
+            min = min(population_estimate),
+            median = median(population_estimate),
+            max = max(population_estimate))
+```
+
+# 6. State water rights doctrine
 
 Pulled from `explore_WaterRights_vulnerability.Rmd` (Parts 2a and 3). State
 surface water and groundwater appropriation doctrines are joined to each supply
@@ -503,7 +592,7 @@ water_supplies |>
 write_csv(water_supplies, file.path(dir_app, "water_supplies.csv"))
 ```
 
-# 6. WBM / LOCA2 climate summary
+# 7. WBM / LOCA2 climate summary
 
 ```{r wbm-data}
 wbm_file <- latest_file("loca2_climate_change_summary")
@@ -535,7 +624,7 @@ st_write(wbm_sf, file.path(dir_app, "wbm_data.gpkg"),
          delete_dsn = TRUE, quiet = TRUE)
 ```
 
-# 7. Municipal / hauled supplies
+# 8. Municipal / hauled supplies
 
 Full WSD (not the rapid subset), since these system types are excluded from the
 scored set but still shown on the map.
@@ -555,7 +644,7 @@ st_write(municipal_hauled, file.path(dir_app, "municipal_hauled.gpkg"),
 nrow(municipal_hauled)
 ```
 
-# 8. Session info
+# 9. Session info
 
 ```{r session-info}
 sessionInfo()
@@ -569,3 +658,7 @@ Resources and Values.* NPS Natural Resource Report NPS/NRSS/CCRP/NRR-2021/2293.
 
 **Water rights:** derived from `explore_WaterRights_vulnerability.Rmd`
 (C.V. Chinnasamy), Parts 2a and 3.
+
+**Service reach:** `src/calc_service_reach.R`; logic, results, and open data
+questions in `Explore/explore_service_reach.Rmd`. Population served from the
+EPA SDWA public water system table.
